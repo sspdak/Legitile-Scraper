@@ -2,11 +2,11 @@ name = "legitile-scraper"
 main = "worker.js"
 compatibility_date = "2024-11-01"
 
-# Run every 5 minutes (288 runs/day instead of 1,440)
 [triggers]
-crons = ["*/5 * * * *"]
+# 1. "*/5 * * * *" -> Process up to 10 pending bills in scrape_queue every 5 minutes
+# 2. "0 14 * * *"  -> Scan lawfilesext.leg.wa.gov once daily (6:00 AM PST) for new 2027-28 bills
+crons = ["*/5 * * * *", "0 14 * * *"]
 
-# Connect to your Search Database
 [[d1_databases]]
 binding = "DB"
 database_name = "legitile-search"
