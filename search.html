@@ -25,7 +25,6 @@
 
         <main class="flex-1 overflow-y-auto p-6 md:p-10 scroll-smooth">
             <div class="bg-white p-6 rounded-xl shadow-sm mb-6 border border-gray-100 max-w-4xl mx-auto">
-                
                 <div class="flex flex-col md:flex-row gap-3 w-full mb-4">
                     <select id="searchBiennium" class="bg-gray-50 border-2 border-gray-200 text-gray-800 font-black uppercase text-[10px] rounded-lg px-4 py-3 outline-none focus:border-[#002e5d] transition cursor-pointer md:w-40">
                         <option value="2025-26" selected>2025-26 Session</option>
@@ -50,13 +49,29 @@
     // Target the scraper API, not the main LegiTile API
     const searchApiUrl = "https://legitile-scraper.ewing-jacob.workers.dev";
 
+    function escapeHtml(str) {
+        return String(str)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#039;");
+    }
+
+    function formatSnippet(rawSnippet) {
+        const escaped = escapeHtml(rawSnippet || "");
+        return escaped
+            .replace(/\[\[HIGHLIGHT\]\]/g, '<mark class="bg-yellow-200 text-gray-900 font-bold px-1 rounded">')
+            .replace(/\[\[\/HIGHLIGHT\]\]/g, '</mark>');
+    }
+
     async function loadSidebar() {
         try {
             const response = await fetch('sidebar.html');
             if (response.ok) {
                 document.getElementById('sidebar-container').innerHTML = await response.text();
                 document.getElementById('userEmailDisplay').innerText = localStorage.getItem('user_email') || 'Staff';
-                
+
                 const path = window.location.pathname;
                 document.querySelectorAll('.nav-item').forEach(item => {
                     if (path.includes(item.getAttribute('href'))) {
@@ -65,11 +80,29 @@
                     }
                 });
             }
-        } catch (error) { console.error("Sidebar failed to load."); }
+        } catch (error) {
+            console.error("Sidebar failed to load.");
+        }
+    }
+
+    async function loadBienniums() {
+        try {
+            const res = await fetch(`${searchApiUrl}/get-bienniums`);
+            if (!res.ok) return;
+            const bienniums = await res.json();
+            if (Array.isArray(bienniums) && bienniums.length > 0) {
+                const select = document.getElementById('searchBiennium');
+                select.innerHTML = bienniums
+                    .map((b, idx) => `<option value="${escapeHtml(b)}" ${idx === 0 ? 'selected' : ''}>${escapeHtml(b)} Session</option>`)
+                    .join('');
+            }
+        } catch (error) {
+            console.error("Failed to load bienniums.");
+        }
     }
 
     window.onload = async () => {
-        await loadSidebar();
+        await Promise.all([loadSidebar(), loadBienniums()]);
     };
 
     async function runSearch() {
@@ -85,15 +118,22 @@
         resultsGrid.innerHTML = '<div class="text-blue-500 font-bold text-sm italic">Querying database...</div>';
 
         try {
-            const res = await fetch(`${searchApiUrl}/search?q=${encodeURIComponent(query)}&biennium=${encodeURIComponent(biennium)}`);
-            
-            const rawText = await res.text(); 
-            
+            const res = await fetch(
+                `${searchApiUrl}/search?q=${encodeURIComponent(query)}&biennium=${encodeURIComponent(biennium)}`
+            );
+
+            const rawText = await res.text();
+
             let data;
             try {
                 data = JSON.parse(rawText);
             } catch (parseError) {
-                throw new Error(`The server returned plain text instead of data: <br><br> <span class="text-gray-500 font-mono text-xs">${rawText}</span>`);
+                const errBox = document.createElement('div');
+                errBox.className = "text-red-500 font-bold text-sm bg-white p-6 rounded-xl border border-red-100";
+                errBox.innerHTML = `The server returned plain text instead of data:<br><br><span class="text-gray-500 font-mono text-xs">${escapeHtml(rawText)}</span>`;
+                resultsGrid.innerHTML = "";
+                resultsGrid.appendChild(errBox);
+                return;
             }
 
             if (!res.ok || data.error) throw new Error(data.error || "Search API failed");
@@ -101,24 +141,32 @@
             if (data.length === 0) {
                 resultsGrid.innerHTML = '<div class="text-gray-500 font-bold text-sm bg-white p-6 rounded-xl border border-gray-100">No matching bills found in the indexed database.</div>';
             } else {
-                resultsGrid.innerHTML = data.map(item => `
-                    <div class="bg-white p-5 rounded-xl shadow-sm border border-gray-100 hover:shadow-md transition">
-                        <div class="flex items-center justify-between mb-2">
-                            <span class="text-lg font-black text-[#002e5d] block leading-tight">${item.bill_number}</span>
-                            <a href="https://app.leg.wa.gov/billsummary?BillNumber=${item.bill_number.replace(/\D/g, '')}&Year=${biennium.split('-')[0]}" target="_blank" class="text-[9px] font-black uppercase text-blue-600 hover:text-blue-800 bg-blue-50 px-3 py-1.5 rounded transition border border-blue-100">Read Full Bill ➔</a>
+                resultsGrid.innerHTML = data.map(item => {
+                    const cleanNum = escapeHtml(item.bill_number || "");
+                    const billDigits = String(item.bill_number || "").replace(/\D/g, '');
+                    const billLink = item.url
+                        ? escapeHtml(item.url)
+                        : `https://app.leg.wa.gov/billsummary?BillNumber=${billDigits}&Year=${encodeURIComponent(biennium.split('-')[0])}`;
+
+                    return `
+                        <div class="bg-white p-5 rounded-xl shadow-sm border border-gray-100 hover:shadow-md transition">
+                            <div class="flex items-center justify-between mb-2">
+                                <span class="text-lg font-black text-[#002e5d] block leading-tight">${cleanNum}</span>
+                                <a href="${billLink}" target="_blank" rel="noopener noreferrer" class="text-[9px] font-black uppercase text-blue-600 hover:text-blue-800 bg-blue-50 px-3 py-1.5 rounded transition border border-blue-100">Read Full Bill ➔</a>
+                            </div>
+                            <div class="text-sm text-gray-600 leading-relaxed bg-gray-50 p-3 rounded-lg border border-gray-200">
+                                ${formatSnippet(item.match_snippet)}
+                            </div>
                         </div>
-                        <div class="text-sm text-gray-600 leading-relaxed bg-gray-50 p-3 rounded-lg border border-gray-200">
-                            ...${item.match_snippet}...
-                        </div>
-                    </div>
-                `).join('');
+                    `;
+                }).join('');
             }
         } catch (e) {
-            resultsGrid.innerHTML = `<div class="text-red-500 font-bold text-sm bg-white p-6 rounded-xl border border-red-100">${e.message}</div>`;
+            resultsGrid.innerHTML = `<div class="text-red-500 font-bold text-sm bg-white p-6 rounded-xl border border-red-100">${escapeHtml(e.message)}</div>`;
+        } finally {
+            searchBtn.innerText = "Search";
+            searchBtn.disabled = false;
         }
-
-        searchBtn.innerText = "Search";
-        searchBtn.disabled = false;
     }
 </script>
 
