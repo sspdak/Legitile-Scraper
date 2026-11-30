@@ -21,6 +21,83 @@ function isAuthorized(request, env) {
   return authHeader === `Bearer ${env.ADMIN_SECRET}`;
 }
 
+// Automatically switches to "2027-28" in Dec 2026 (prefiling) and advances every odd-year biennium
+function getActiveBiennium(date = new Date()) {
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth(); // 0-indexed (11 = December)
+
+  // Odd year (e.g., 2027) -> 2027-28
+  if (year % 2 === 1) {
+    return `${year}-${String((year + 1) % 100).padStart(2, "0")}`;
+  }
+  // Even year in December (e.g., Dec 2026 prefiling) -> upcoming 2027-28 biennium
+  if (month === 11) {
+    const nextOdd = year + 1;
+    return `${nextOdd}-${String((nextOdd + 1) % 100).padStart(2, "0")}`;
+  }
+  // Even year Jan-Nov (e.g., 2026) -> current 2025-26 biennium
+  const prevOdd = year - 1;
+  return `${prevOdd}-${String(year % 100).padStart(2, "0")}`;
+}
+
+async function syncBienniumDirectory(env, biennium) {
+  const directories = [
+    `https://lawfilesext.leg.wa.gov/biennium/${biennium}/Htm/Bills/House%20Bills/`,
+    `https://lawfilesext.leg.wa.gov/biennium/${biennium}/Htm/Bills/Senate%20Bills/`,
+    `https://lawfilesext.leg.wa.gov/biennium/${biennium}/Htm/Bills/House%20Passed%20Legislature/`,
+    `https://lawfilesext.leg.wa.gov/biennium/${biennium}/Htm/Bills/Senate%20Passed%20Legislature/`,
+    `https://lawfilesext.leg.wa.gov/biennium/${biennium}/Htm/Bills/House%20Resolutions/`,
+    `https://lawfilesext.leg.wa.gov/biennium/${biennium}/Htm/Bills/Senate%20Resolutions/`,
+  ];
+
+  const allFiles = new Map();
+  const regex = /href="([^"]+\.htm)"/gi;
+
+  for (const dirUrl of directories) {
+    const res = await fetch(dirUrl);
+    if (!res.ok) continue;
+
+    const html = await res.text();
+    let match;
+
+    while ((match = regex.exec(html)) !== null) {
+      const fileHref = match[1];
+      const fileName = fileHref.split("/").pop();
+      const billNumMatch = fileName.match(/^(\d{4})/);
+
+      if (billNumMatch) {
+        const fullUrl = fileHref.startsWith("http")
+          ? fileHref
+          : fileHref.startsWith("/")
+          ? `https://lawfilesext.leg.wa.gov${fileHref}`
+          : `${dirUrl}${fileHref}`;
+
+        allFiles.set(fullUrl, {
+          billNumber: billNumMatch[1],
+          url: fullUrl,
+          biennium,
+        });
+      }
+    }
+  }
+
+  const insertStmt = env.DB.prepare(
+    "INSERT OR IGNORE INTO scrape_queue (bill_number, url, biennium, status) VALUES (?, ?, ?, 'pending')"
+  );
+
+  const batch = [];
+  for (const bill of allFiles.values()) {
+    batch.push(insertStmt.bind(bill.billNumber, bill.url, bill.biennium));
+    if (batch.length === 50) {
+      await env.DB.batch(batch);
+      batch.length = 0;
+    }
+  }
+  if (batch.length > 0) await env.DB.batch(batch);
+
+  return allFiles.size;
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
@@ -28,16 +105,16 @@ export default {
     }
 
     const url = new URL(request.url);
+    const defaultBiennium = getActiveBiennium();
 
     // --- 1.0 FULL-TEXT BILL SEARCH (Used by search.html) ---
     if (request.method === "GET" && url.pathname === "/search") {
       const query = (url.searchParams.get("q") || "").trim();
-      const biennium = url.searchParams.get("biennium") || "2025-26";
+      const biennium = url.searchParams.get("biennium") || defaultBiennium;
 
       if (!query) return jsonResponse({ error: "Missing search query" }, 400);
 
       try {
-        // Wrap phrase in double quotes for exact phrase FTS5 matching
         const ftsQuery = `"${query.replace(/"/g, '""')}"`;
         const sql = `
           SELECT 
@@ -63,76 +140,26 @@ export default {
           "SELECT DISTINCT biennium FROM scrape_queue ORDER BY biennium DESC"
         ).all();
         let bienniums = results.map((r) => r.biennium).filter(Boolean);
-        if (bienniums.length === 0) bienniums = ["2025-26"];
+        if (!bienniums.includes(defaultBiennium)) {
+          bienniums.unshift(defaultBiennium);
+        }
         return jsonResponse(bienniums);
       } catch (e) {
         return jsonResponse({ error: e.message }, 500);
       }
     }
 
-    // --- 1.2 HISTORICAL AUTO-FEEDER ---
+    // --- 1.2 HISTORICAL / MANUAL AUTO-FEEDER ---
     if (request.method === "POST" && url.pathname === "/build-database") {
       if (!isAuthorized(request, env)) {
         return jsonResponse({ error: "Unauthorized" }, 401);
       }
 
       try {
-        const { biennium } = await request.json();
-        if (!biennium) throw new Error("Missing biennium");
-
-        const directories = [
-          `https://lawfilesext.leg.wa.gov/biennium/${biennium}/Htm/Bills/House%20Bills/`,
-          `https://lawfilesext.leg.wa.gov/biennium/${biennium}/Htm/Bills/Senate%20Bills/`,
-          `https://lawfilesext.leg.wa.gov/biennium/${biennium}/Htm/Bills/House%20Passed%20Legislature/`,
-          `https://lawfilesext.leg.wa.gov/biennium/${biennium}/Htm/Bills/Senate%20Passed%20Legislature/`,
-        ];
-
-        const allFiles = new Map();
-        const regex = /href="([^"]+\.htm)"/gi;
-
-        for (const dirUrl of directories) {
-          const res = await fetch(dirUrl);
-          if (!res.ok) continue;
-
-          const html = await res.text();
-          let match;
-
-          while ((match = regex.exec(html)) !== null) {
-            const fileHref = match[1];
-            const fileName = fileHref.split("/").pop();
-            const billNumMatch = fileName.match(/^(\d{4})/);
-
-            if (billNumMatch) {
-              const fullUrl = fileHref.startsWith("http")
-                ? fileHref
-                : fileHref.startsWith("/")
-                ? `https://lawfilesext.leg.wa.gov${fileHref}`
-                : `${dirUrl}${fileHref}`;
-
-              allFiles.set(fullUrl, {
-                billNumber: billNumMatch[1],
-                url: fullUrl,
-                biennium,
-              });
-            }
-          }
-        }
-
-        const insertStmt = env.DB.prepare(
-          "INSERT OR IGNORE INTO scrape_queue (bill_number, url, biennium, status) VALUES (?, ?, ?, 'pending')"
-        );
-
-        const batch = [];
-        for (const bill of allFiles.values()) {
-          batch.push(insertStmt.bind(bill.billNumber, bill.url, bill.biennium));
-          if (batch.length === 50) {
-            await env.DB.batch(batch);
-            batch.length = 0;
-          }
-        }
-        if (batch.length > 0) await env.DB.batch(batch);
-
-        return jsonResponse({ success: true, total_files_queued: allFiles.size });
+        const body = await request.json().catch(() => ({}));
+        const biennium = body.biennium || defaultBiennium;
+        const totalFiles = await syncBienniumDirectory(env, biennium);
+        return jsonResponse({ success: true, biennium, total_files_scanned: totalFiles });
       } catch (e) {
         return jsonResponse({ error: e.message }, 500);
       }
@@ -140,7 +167,7 @@ export default {
 
     // --- 1.3 URL DIRECTORY (For identifying ghost phrases) ---
     if (request.method === "GET" && url.pathname === "/all-urls") {
-      const biennium = url.searchParams.get("biennium") || "2025-26";
+      const biennium = url.searchParams.get("biennium") || defaultBiennium;
       try {
         const { results } = await env.DB.prepare(
           "SELECT bill_number, url FROM scrape_queue WHERE biennium = ? AND status = 'completed'"
@@ -162,7 +189,7 @@ export default {
     // --- 1.4 REPORT ENDPOINT ---
     if (request.method === "GET" && url.pathname === "/generate-report") {
       const query = (url.searchParams.get("q") || "").trim();
-      const biennium = url.searchParams.get("biennium") || "2025-26";
+      const biennium = url.searchParams.get("biennium") || defaultBiennium;
 
       if (!query) return jsonResponse({ error: "Missing query" }, 400);
 
@@ -188,7 +215,7 @@ export default {
     // --- 1.5 PROXY ENDPOINT FOR BILL STATUS ---
     if (request.method === "GET" && url.pathname === "/get-bill-status") {
       const billNumber = url.searchParams.get("billNumber");
-      const biennium = url.searchParams.get("biennium") || "2025-26";
+      const biennium = url.searchParams.get("biennium") || defaultBiennium;
 
       if (!billNumber) return jsonResponse({ error: "Missing bill number" }, 400);
 
@@ -304,7 +331,7 @@ export default {
 
     // --- 1.7 DB STATS ENDPOINT ---
     if (request.method === "GET" && url.pathname === "/db-stats") {
-      const biennium = url.searchParams.get("biennium") || "2025-26";
+      const biennium = url.searchParams.get("biennium") || defaultBiennium;
       try {
         const result = await env.DB.prepare(
           "SELECT COUNT(DISTINCT bill_number) as total FROM scrape_queue WHERE biennium = ? AND status = 'completed'"
@@ -321,9 +348,16 @@ export default {
     return new Response("LegiTile Scraper is online.", { headers: corsHeaders });
   },
 
-  // --- 2. BACKGROUND CRON JOB ---
+  // --- 2. BACKGROUND CRON JOBS ---
   async scheduled(event, env, ctx) {
-    // Uses partial index idx_scrape_queue_pending
+    // Daily 6:00 AM PST cron ("0 14 * * *"): Discover newly prefiled/introduced bills
+    if (event.cron === "0 14 * * *") {
+      const activeBiennium = getActiveBiennium();
+      await syncBienniumDirectory(env, activeBiennium);
+      return;
+    }
+
+    // Every 5 minutes cron ("*/5 * * * *"): Process up to 10 pending items using idx_scrape_queue_pending
     const { results: queueItems } = await env.DB.prepare(
       "SELECT id, bill_number, url, biennium, last_scraped FROM scrape_queue WHERE status = 'pending' LIMIT 10"
     ).all();
@@ -352,7 +386,6 @@ export default {
 
         const statements = [];
 
-        // Only run DELETE if this URL was previously scraped (avoids unindexed FTS table scan on new bills)
         if (item.last_scraped) {
           statements.push(env.DB.prepare("DELETE FROM bill_texts WHERE url = ?").bind(item.url));
         }
