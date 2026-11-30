@@ -1,12 +1,12 @@
 name = "legitile-scraper"
 main = "worker.js"
-compatibility_date = "2024-03-20"
+compatibility_date = "2024-11-01"
 
-# Tell Cloudflare to run this worker every 5 minutes
+# Run every 5 minutes (288 runs/day instead of 1,440)
 [triggers]
-crons = ["* * * * *"]
+crons = ["*/5 * * * *"]
 
-# Connect to your newly created Search Database
+# Connect to your Search Database
 [[d1_databases]]
 binding = "DB"
 database_name = "legitile-search"
