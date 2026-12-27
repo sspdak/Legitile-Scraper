@@ -22,7 +22,6 @@ async function withEdgeCache(request, ctx, cacheSeconds, fetcher) {
 
   let cached = await cache.match(cacheKey);
   if (cached) {
-    // Re-attach CORS headers just in case
     const resp = new Response(cached.body, cached);
     Object.entries(corsHeaders).forEach(([k, v]) => resp.headers.set(k, v));
     resp.headers.set("X-Cache", "HIT");
@@ -116,12 +115,10 @@ async function syncBienniumDirectory(env, biennium) {
   return allFiles.size;
 }
 
-// Helper: Escape double quotes for FTS5 phrase matching
-function buildFtsQuery(query, biennium) {
+// Helper: Escape double quotes for FTS5 phrase matching without polluting snippet()
+function buildFtsQuery(query) {
   const safePhrase = query.replace(/"/g, '""');
-  const safeBiennium = biennium.replace(/"/g, '""');
-  // Filtering biennium inside MATCH lets FTS5 prune non-matching sessions immediately
-  return `biennium:"${safeBiennium}" "${safePhrase}"`;
+  return `"${safePhrase}"`;
 }
 
 export default {
@@ -145,18 +142,18 @@ export default {
 
       return withEdgeCache(request, ctx, 600, async () => {
         try {
-          const ftsQuery = buildFtsQuery(query, biennium);
+          const ftsQuery = buildFtsQuery(query);
           const sql = `
             SELECT 
               bill_number, 
               url, 
               snippet(bill_texts, 3, '[[HIGHLIGHT]]', '[[/HIGHLIGHT]]', '...', 32) AS match_snippet
             FROM bill_texts
-            WHERE bill_texts MATCH ?
+            WHERE biennium = ? AND bill_texts MATCH ?
             ORDER BY rank
             LIMIT 50
           `;
-          const { results } = await env.DB.prepare(sql).bind(ftsQuery).all();
+          const { results } = await env.DB.prepare(sql).bind(biennium, ftsQuery).all();
           return jsonResponse(results, 200, 600);
         } catch (e) {
           return jsonResponse({ error: e.message }, 500);
@@ -233,18 +230,18 @@ export default {
 
       return withEdgeCache(request, ctx, 600, async () => {
         try {
-          const ftsQuery = buildFtsQuery(query, biennium);
+          const ftsQuery = buildFtsQuery(query);
           const sql = `
             SELECT 
               bill_number, 
               url, 
               snippet(bill_texts, 3, '', '', '...', 40) AS match_snippet
             FROM bill_texts 
-            WHERE bill_texts MATCH ? 
+            WHERE biennium = ? AND bill_texts MATCH ? 
             ORDER BY rank 
             LIMIT 250
           `;
-          const { results } = await env.DB.prepare(sql).bind(ftsQuery).all();
+          const { results } = await env.DB.prepare(sql).bind(biennium, ftsQuery).all();
           return jsonResponse(results, 200, 600);
         } catch (e) {
           return jsonResponse({ error: e.message }, 500);
@@ -259,7 +256,6 @@ export default {
 
       if (!billNumber) return jsonResponse({ error: "Missing bill number" }, 400);
 
-      // Edge cache WA Leg SOAP status responses for 15 mins too
       return withEdgeCache(request, ctx, 900, async () => {
         try {
           const cleanBillNum = billNumber.replace(/\D/g, "");
